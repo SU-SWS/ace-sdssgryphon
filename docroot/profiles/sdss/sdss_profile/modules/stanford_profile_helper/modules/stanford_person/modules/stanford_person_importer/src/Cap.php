@@ -43,6 +43,22 @@ class Cap implements CapInterface {
   const MAX_RETRY_WAIT = 120;
 
   /**
+   * The most time, in seconds, one process spends waiting on retries.
+   *
+   * Every stanford_migrate cron job loads the person migration, which calls
+   * the API. Without a total limit, each of those calls could wait during a
+   * rate limit, and one cron run would stall for many minutes.
+   */
+  const MAX_TOTAL_RETRY_WAIT = 120;
+
+  /**
+   * Seconds this process has already spent waiting on retries.
+   *
+   * @var int
+   */
+  protected static $totalRetryWait = 0;
+
+  /**
    * CAPx API username.
    *
    * @var string
@@ -259,7 +275,8 @@ class Cap implements CapInterface {
    * Get how long to wait before retrying a failed request.
    *
    * Only command line requests (drush and cron) wait, so a page request is
-   * never held up for minutes.
+   * never held up for minutes. All the waits in one process together are
+   * limited to MAX_TOTAL_RETRY_WAIT, after which requests fail right away.
    *
    * @param \Psr\Http\Message\ResponseInterface|null $response
    *   The failed response, if there was one.
@@ -280,8 +297,19 @@ class Cap implements CapInterface {
     }
     $retry_after = $response->getHeaderLine('Retry-After');
     // Without a Retry-After header, back off for 1 minute, then 2.
-    $wait = is_numeric($retry_after) ? (int) $retry_after : 60 * ($attempt + 1);
-    return $wait <= self::MAX_RETRY_WAIT ? max($wait, 1) : NULL;
+    $wait = max(is_numeric($retry_after) ? (int) $retry_after : 60 * ($attempt + 1), 1);
+    if ($wait > self::MAX_RETRY_WAIT || static::$totalRetryWait + $wait > self::MAX_TOTAL_RETRY_WAIT) {
+      return NULL;
+    }
+    static::$totalRetryWait += $wait;
+    return $wait;
+  }
+
+  /**
+   * Reset the time this process has spent waiting on retries.
+   */
+  public static function resetRetryWait(): void {
+    static::$totalRetryWait = 0;
   }
 
   /**

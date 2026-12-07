@@ -109,8 +109,9 @@ class CapTest extends UnitTestCase {
    * {@inheritDoc}
    */
   protected function tearDown(): void {
-    // Don't leak settings overrides into other tests.
+    // Don't leak settings overrides or retry waits into other tests.
     new Settings([]);
+    Cap::resetRetryWait();
     parent::tearDown();
   }
 
@@ -348,6 +349,32 @@ class CapTest extends UnitTestCase {
 
     $this->assertEquals(7, $service->getTotalProfileCount(Url::fromUri('http://localhost')));
     $this->assertEquals([5], $service->waits);
+
+    // Once the process has used up its total retry wait, a rate limited
+    // request fails right away instead of waiting again.
+    // The mock cache never stores the token, so each count requests a token
+    // first.
+    $token = new Response(200, [], json_encode(['access_token' => 'foo', 'expires_in' => 3600]));
+    $responses = [
+      $token,
+      new Response(429, ['Retry-After' => '100']),
+      new Response(200, [], json_encode(['totalCount' => 8])),
+      $token,
+      new Response(429, ['Retry-After' => '100']),
+    ];
+    $this->assertEquals(8, $service->getTotalProfileCount(Url::fromUri('http://localhost')));
+    $this->assertEquals([5, 100], $service->waits);
+
+    $failed = FALSE;
+    try {
+      $service->getTotalProfileCount(Url::fromUri('http://localhost'));
+    }
+    catch (\Exception $e) {
+      $failed = TRUE;
+    }
+    $this->assertTrue($failed, 'The rate limited request is not retried.');
+    $this->assertEquals([5, 100], $service->waits);
+    $this->assertEmpty($responses);
   }
 
   /**

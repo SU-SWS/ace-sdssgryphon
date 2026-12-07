@@ -38,6 +38,6 @@ $settings['CAP_CLIENT_SECRET'] = '...';
 
 Failed requests are logged to the `stanford_person_importer` channel. Each entry includes the status code, the gateway's `X-Gateway-Limit` and `X-Gateway-Error` headers, and the response body.
 
-- **Rate limits and outages (429, 502, 503):** on drush and cron runs, the request is retried up to 2 times. It waits as long as the `Retry-After` header asks, up to 2 minutes, or 1 minute and then 2 minutes when there is no header. Page requests are not retried.
+- **Rate limits and outages (429, 502, 503):** on drush and cron runs, the request is retried up to 2 times. It waits as long as the `Retry-After` header asks, up to 2 minutes, or 1 minute and then 2 minutes when there is no header. All the waits in one drush or cron process are limited to 2 minutes in total, so later rate-limited requests in the same run fail right away. This matters because every `stanford_migrate` cron job loads the person migration, which calls the API. Page requests are not retried.
 - **Failure to build the importer URLs:** the migration is disabled for that request, so existing people are not removed.
 - **Bad credentials:** the token endpoint answers a known client ID with a wrong secret with `400 {"error":"invalid_request"}`, and an unknown client ID with `401 {"error":"invalid_client"}`.
