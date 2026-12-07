@@ -12,19 +12,28 @@ use Drupal\Core\Url;
 interface CapInterface {
 
   /**
-   * API url used for organization data.
+   * CAP API gateway url, used for organization and profile data.
+   *
+   * Override with $settings['CAP_API_URL'] in a settings.php file.
    */
-  const API_URL = 'https://api.stanford.edu';
+  const API_URL = 'https://api.med.stanford.edu';
 
   /**
    * Authentication url.
+   *
+   * Override with $settings['CAP_AUTH_URL'] in a settings.php file.
    */
-  const AUTH_URL = 'https://authz.stanford.edu/oauth/token';
+  const AUTH_URL = 'https://authz.med.stanford.edu/oauth2/token';
 
   /**
-   * The actual CAP API.
+   * The profiles API path, appended to the API url.
    */
-  const CAP_URL = 'https://cap.stanford.edu/cap-api/api/profiles/v1';
+  const PROFILES_PATH = '/profiles/v1';
+
+  /**
+   * The actual CAP API, when the API url is not overridden.
+   */
+  const CAP_URL = self::API_URL . self::PROFILES_PATH;
 
   /**
    * Set the CAP Client ID.
