@@ -32,7 +32,7 @@ jobs:
         with:
           key: ${{ secrets.ACQUIA_SSH_KEY }}
           name: id_rsa
-          known_hosts: ${{ secrets.KNOWN_HOSTS }}
+          known_hosts: unnecessary
           if_key_exists: fail
       - uses: actions/checkout@v6
       - name: Restore Cache
@@ -50,7 +50,7 @@ jobs:
           mysql -h mysql -P 3306 -u root -pdrupal -e 'SET GLOBAL max_allowed_packet=67108864;' &&
           rm -rf /var/www/html &&
           ln -snf $GITHUB_WORKSPACE /var/www/html &&
-          ssh-keyscan -t rsa stanfordsos.ssh.prod.acquia-sites.com >> /root/.ssh/known_hosts &&
+          ssh-keyscan stanfordsos.ssh.prod.acquia-sites.com >> /root/.ssh/known_hosts &&
           composer install -n &&
           blt settings &&
           mkdir -p docroot/sites/default/files &&
