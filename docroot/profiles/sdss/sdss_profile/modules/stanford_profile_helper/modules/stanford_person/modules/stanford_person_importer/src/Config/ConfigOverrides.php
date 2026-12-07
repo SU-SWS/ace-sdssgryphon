@@ -9,6 +9,7 @@ use Drupal\Core\Config\ConfigFactoryOverrideInterface;
 use Drupal\Core\Config\StorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Url;
+use Drupal\stanford_person_importer\Cap;
 use Drupal\stanford_person_importer\CapInterface;
 
 /**
@@ -107,8 +108,28 @@ class ConfigOverrides implements ConfigFactoryOverrideInterface {
       $overrides['migrate_plus.migration.su_stanford_person']['source']['urls'] = $urls;
       $overrides['migrate_plus.migration.su_stanford_person']['source']['authentication']['client_id'] = $this->getCapClientId();
       $overrides['migrate_plus.migration.su_stanford_person']['source']['authentication']['client_secret'] = $this->getCapClientSecret();
+      // Keep the migration on the same token url as the CAP service, so the
+      // settings.php override covers both. These are merged over the
+      // migration group's authentication settings.
+      $overrides['migrate_plus.migration.su_stanford_person']['source']['authentication'] += $this->getAuthUrlParts();
     }
     return $overrides;
+  }
+
+  /**
+   * Split the CAP token url into the oauth2 plugin's base_uri and token_url.
+   *
+   * @return array
+   *   Keyed array with base_uri and token_url, or empty if the url is invalid.
+   */
+  protected function getAuthUrlParts(): array {
+    $parts = parse_url(Cap::getAuthUrl());
+    if (empty($parts['scheme']) || empty($parts['host'])) {
+      return [];
+    }
+    $base_uri = $parts['scheme'] . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
+    $token_url = ($parts['path'] ?? '/') . (isset($parts['query']) ? '?' . $parts['query'] : '');
+    return ['base_uri' => $base_uri, 'token_url' => $token_url];
   }
 
   /**
@@ -256,7 +277,8 @@ class ConfigOverrides implements ConfigFactoryOverrideInterface {
    *   Client ID string.
    */
   protected function getCapClientId(): string {
-    return $this->configPages->getValue('stanford_person_importer', 'su_person_cap_username', 0, 'value') ?? '';
+    // Credentials in settings.php take priority over the config pages values.
+    return Cap::getClientIdOverride() ?: ($this->configPages->getValue('stanford_person_importer', 'su_person_cap_username', 0, 'value') ?? '');
   }
 
   /**
@@ -266,7 +288,7 @@ class ConfigOverrides implements ConfigFactoryOverrideInterface {
    *   Client secret string.
    */
   protected function getCapClientSecret(): string {
-    return $this->configPages->getValue('stanford_person_importer', 'su_person_cap_password', 0, 'value') ?? '';
+    return Cap::getClientSecretOverride() ?: ($this->configPages->getValue('stanford_person_importer', 'su_person_cap_password', 0, 'value') ?? '');
   }
 
 }

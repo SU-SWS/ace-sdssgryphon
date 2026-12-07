@@ -12,12 +12,16 @@ use Drupal\Core\Form\FormState;
 use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\Core\Logger\LoggerChannelInterface;
 use Drupal\Core\PathProcessor\OutboundPathProcessorInterface;
+use Drupal\Core\Site\Settings;
 use Drupal\Core\Url;
 use Drupal\Core\Utility\UnroutedUrlAssembler;
 use Drupal\stanford_person_importer\Cap;
 use Drupal\taxonomy\TermInterface;
 use Drupal\Tests\UnitTestCase;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ClientException;
+use GuzzleHttp\Psr7\Request as GuzzleRequest;
+use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Psr7\Stream;
 use Psr\Http\Message\ResponseInterface;
 use Symfony\Component\HttpFoundation\Request;
@@ -60,6 +64,13 @@ class CapTest extends UnitTestCase {
   protected $cacheData;
 
   /**
+   * Requests made to the mock guzzle client: method, url and options.
+   *
+   * @var array
+   */
+  protected $requests = [];
+
+  /**
    * {@inheritDoc}
    */
   public function setup(): void {
@@ -92,6 +103,16 @@ class CapTest extends UnitTestCase {
     $container->set('string_translation', $this->getStringTranslationStub());
     $container->set('unrouted_url_assembler', $unrouted_assembler);
     \Drupal::setContainer($container);
+  }
+
+  /**
+   * {@inheritDoc}
+   */
+  protected function tearDown(): void {
+    // Don't leak settings overrides or retry waits into other tests.
+    new Settings([]);
+    Cap::resetRetryWait();
+    parent::tearDown();
   }
 
   /**
@@ -174,22 +195,22 @@ class CapTest extends UnitTestCase {
   public function testUrls() {
     $url = urldecode($this->service->getOrganizationUrl(['foo', 'bar'])
       ->toString());
-    $this->assertEquals('https://cap.stanford.edu/cap-api/api/profiles/v1?orgCodes=FOO,BAR', $url);
+    $this->assertEquals('https://api.med.stanford.edu/profiles/v1?orgCodes=FOO,BAR', $url);
 
     $url = urldecode($this->service->getOrganizationUrl(['foo', 'bar'], TRUE)
       ->toString());
-    $this->assertEquals('https://cap.stanford.edu/cap-api/api/profiles/v1?orgCodes=FOO,BAR&includeChildren=true', $url);
+    $this->assertEquals('https://api.med.stanford.edu/profiles/v1?orgCodes=FOO,BAR&includeChildren=true', $url);
 
     $url = urldecode($this->service->getWorkgroupUrl(['foo:bar_-baz'])
       ->toString());
-    $this->assertEquals('https://cap.stanford.edu/cap-api/api/profiles/v1?privGroups=FOO:BAR_-BAZ', $url);
+    $this->assertEquals('https://api.med.stanford.edu/profiles/v1?privGroups=FOO:BAR_-BAZ', $url);
 
     $url = urldecode($this->service->getSunetUrl(['foobarbaz'])->toString());
-    $this->assertEquals('https://cap.stanford.edu/cap-api/api/profiles/v1?uids=foobarbaz&ps=1', $url);
+    $this->assertEquals('https://api.med.stanford.edu/profiles/v1?uids=foobarbaz&ps=1', $url);
 
     $sunets = array_fill(0, 20, 'foo');
     $url = urldecode($this->service->getSunetUrl($sunets)->toString());
-    $this->assertEquals("https://cap.stanford.edu/cap-api/api/profiles/v1?uids=foo&ps=1", $url);
+    $this->assertEquals("https://api.med.stanford.edu/profiles/v1?uids=foo&ps=1", $url);
   }
 
   /**
@@ -234,9 +255,133 @@ class CapTest extends UnitTestCase {
   }
 
   /**
+   * Requests use the CAP gateway's authentication methods.
+   */
+  public function testGatewayAuthentication() {
+    $this->guzzleBody = json_encode([
+      'totalCount' => 20,
+      'expires_in' => 3600,
+      'access_token' => 'foo',
+    ]);
+    $this->service->setClientId('client')->setClientSecret('secret');
+    $url = $this->service->getWorkgroupUrl(['test:group']);
+    $this->assertEquals(20, $this->service->getTotalProfileCount($url));
+
+    [$method, $url, $options] = $this->requests[0];
+    $this->assertEquals('POST', $method);
+    $this->assertEquals(Cap::AUTH_URL, $url);
+    $this->assertEquals(['grant_type' => 'client_credentials'], $options['form_params']);
+    $this->assertEquals(['client', 'secret'], $options['auth']);
+    $this->assertArrayNotHasKey('query', $options);
+
+    [$method, $url, $options] = $this->requests[1];
+    $this->assertEquals('GET', $method);
+    $this->assertStringStartsWith(Cap::API_URL . '/profiles/v1?', $url);
+    $this->assertStringNotContainsString('access_token', $url);
+    $this->assertEquals('Bearer foo', $options['headers']['Authorization']);
+  }
+
+  /**
+   * Urls and credentials can be overridden in settings.php.
+   */
+  public function testSettingsOverrides() {
+    new Settings([
+      'CAP_API_URL' => 'https://api-dev.med.stanford.edu',
+      'CAP_AUTH_URL' => 'https://authz-dev.med.stanford.edu/oauth2/token',
+      'CAP_CLIENT_ID' => 'settings-client',
+      'CAP_CLIENT_SECRET' => 'settings-secret',
+    ]);
+    $this->guzzleBody = json_encode([
+      'totalCount' => 1,
+      'expires_in' => 3600,
+      'access_token' => 'foo',
+    ]);
+    $this->service->setClientId('client')->setClientSecret('secret');
+    $this->service->getTotalProfileCount($this->service->getSunetUrl(['foo']));
+
+    [, $url, $options] = $this->requests[0];
+    $this->assertEquals('https://authz-dev.med.stanford.edu/oauth2/token', $url);
+    $this->assertEquals(['settings-client', 'settings-secret'], $options['auth']);
+    [, $url] = $this->requests[1];
+    $this->assertStringStartsWith('https://api-dev.med.stanford.edu/profiles/v1?', $url);
+  }
+
+  /**
+   * Rate limited requests are retried after the wait the gateway asks for.
+   */
+  public function testRateLimitRetry() {
+    $responses = [
+      new Response(200, [], json_encode(['access_token' => 'foo', 'expires_in' => 3600])),
+      new Response(429, ['Retry-After' => '5', 'X-Gateway-Limit' => 'exceeded']),
+      new Response(200, [], json_encode(['totalCount' => 7])),
+    ];
+    $guzzle = $this->createMock(ClientInterface::class);
+    $guzzle->method('request')
+      ->willReturnCallback(function ($method, $url) use (&$responses) {
+        $response = array_shift($responses);
+        if ($response->getStatusCode() >= 400) {
+          throw new ClientException('Too many requests', new GuzzleRequest($method, $url), $response);
+        }
+        return $response;
+      });
+
+    $logger_factory = $this->createMock(LoggerChannelFactoryInterface::class);
+    $logger_factory->method('get')->willReturn($this->createMock(LoggerChannelInterface::class));
+    $cache = $this->createMock(CacheBackendInterface::class);
+
+    $service = new class($guzzle, $this->getEntityTypeManager(), $cache, $this->createMock(Connection::class), $logger_factory) extends Cap {
+
+      /**
+       * Seconds the service waited before each retry.
+       *
+       * @var int[]
+       */
+      public array $waits = [];
+
+      /**
+       * {@inheritDoc}
+       */
+      protected function wait(int $seconds): void {
+        $this->waits[] = $seconds;
+      }
+
+    };
+
+    $this->assertEquals(7, $service->getTotalProfileCount(Url::fromUri('http://localhost')));
+    $this->assertEquals([5], $service->waits);
+
+    // Once the process has used up its total retry wait, a rate limited
+    // request fails right away instead of waiting again.
+    // The mock cache never stores the token, so each count requests a token
+    // first.
+    $token = new Response(200, [], json_encode(['access_token' => 'foo', 'expires_in' => 3600]));
+    $responses = [
+      $token,
+      new Response(429, ['Retry-After' => '100']),
+      new Response(200, [], json_encode(['totalCount' => 8])),
+      $token,
+      new Response(429, ['Retry-After' => '100']),
+    ];
+    $this->assertEquals(8, $service->getTotalProfileCount(Url::fromUri('http://localhost')));
+    $this->assertEquals([5, 100], $service->waits);
+
+    $failed = FALSE;
+    try {
+      $service->getTotalProfileCount(Url::fromUri('http://localhost'));
+    }
+    catch (\Exception $e) {
+      $failed = TRUE;
+    }
+    $this->assertTrue($failed, 'The rate limited request is not retried.');
+    $this->assertEquals([5, 100], $service->waits);
+    $this->assertEmpty($responses);
+  }
+
+  /**
    * Mock guzzle client request callback.
    */
-  public function guzzleRequestCallback() {
+  public function guzzleRequestCallback($method, $url, $options = []) {
+    $this->requests[] = [$method, $url, $options];
     if ($this->guzzleStatusCode == 0) {
       throw new \Exception('It failed');
     }

@@ -7,11 +7,14 @@ use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\Logger\LoggerChannelFactoryInterface;
+use Drupal\Core\Site\Settings;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
 use Drupal\Core\Url;
 use Drupal\taxonomy\TermInterface;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Exception\RequestException;
+use Psr\Http\Message\ResponseInterface;
 
 /**
  * Stanford CAP API helper service.
@@ -21,6 +24,39 @@ use GuzzleHttp\Exception\GuzzleException;
 class Cap implements CapInterface {
 
   use StringTranslationTrait;
+
+  /**
+   * Gateway status codes that are worth retrying after a wait.
+   */
+  const RETRY_STATUS_CODES = [429, 502, 503];
+
+  /**
+   * How many times a rate limited or unavailable request is retried.
+   */
+  const MAX_RETRIES = 2;
+
+  /**
+   * The longest wait, in seconds, before a retry.
+   *
+   * The CAP gateway asks clients to wait 1-2 minutes after a 429.
+   */
+  const MAX_RETRY_WAIT = 120;
+
+  /**
+   * The most time, in seconds, one process spends waiting on retries.
+   *
+   * Every stanford_migrate cron job loads the person migration, which calls
+   * the API. Without a total limit, each of those calls could wait during a
+   * rate limit, and one cron run would stall for many minutes.
+   */
+  const MAX_TOTAL_RETRY_WAIT = 120;
+
+  /**
+   * Seconds this process has already spent waiting on retries.
+   *
+   * @var int
+   */
+  protected static $totalRetryWait = 0;
 
   /**
    * CAPx API username.
@@ -121,7 +157,8 @@ class Cap implements CapInterface {
    * {@inheritDoc}
    */
   public function setClientId(string $client_id): self {
-    $this->clientId = $client_id;
+    // Credentials in settings.php take priority over the config pages values.
+    $this->clientId = self::getClientIdOverride() ?: $client_id;
     return $this;
   }
 
@@ -129,33 +166,172 @@ class Cap implements CapInterface {
    * {@inheritDoc}
    */
   public function setClientSecret(string $secret): self {
-    $this->clientSecret = $secret;
+    $this->clientSecret = self::getClientSecretOverride() ?: $secret;
     return $this;
+  }
+
+  /**
+   * Get the client ID set in settings.php, if any.
+   *
+   * @return string
+   *   Client ID, or an empty string.
+   */
+  public static function getClientIdOverride(): string {
+    return (string) Settings::get('CAP_CLIENT_ID', '');
+  }
+
+  /**
+   * Get the client secret set in settings.php, if any.
+   *
+   * @return string
+   *   Client secret, or an empty string.
+   */
+  public static function getClientSecretOverride(): string {
+    return (string) Settings::get('CAP_CLIENT_SECRET', '');
+  }
+
+  /**
+   * Get the API url.
+   *
+   * @param string $path
+   *   API path to append.
+   * @param array $options
+   *   Options to pass into the Url::fromUri() method.
+   *
+   * @return \Drupal\Core\Url
+   *   Full url of the API.
+   */
+  public static function getApiUrl(string $path = '', array $options = []): Url {
+    return Url::fromUri(rtrim(Settings::get('CAP_API_URL', self::API_URL), '/') . $path, $options);
+  }
+
+  /**
+   * Get the OAuth token url.
+   *
+   * @return string
+   *   Full url of the OAuth token service.
+   */
+  public static function getAuthUrl(): string {
+    return Settings::get('CAP_AUTH_URL', self::AUTH_URL);
   }
 
   /**
    * Call the API and return the response.
    *
-   * @param \Drupal\Core\Url $url
+   * Rate limited (429) or unavailable (502, 503) requests are retried after
+   * the wait the gateway asks for. Every failure is logged with the gateway's
+   * headers, which tell rate limits and gateway errors apart from bad
+   * credentials or CAP API errors.
+   *
+   * @param \Drupal\Core\Url|string $url
    *   API Url.
    * @param array $options
    *   Guzzle request options.
+   * @param string $method
+   *   HTTP method.
    *
    * @return bool|array
    *   Response string or false if failed.
    */
-  protected function getApiResponse(Url $url, array $options = []) {
-    try {
-      $response = $this->client->request('GET', $url->toString(TRUE)->getGeneratedUrl(), $options);
-    }
-    catch (GuzzleException | \Exception $e) {
-      $this->cache->delete('cap:access_token');
-      // Most errors originate from the API itself, log the error and let it
-      // fall over.
-      $this->logger->error('An unexpected error came from the API: %message', ['%message' => $e->getMessage()]);
-      throw new \Exception($e->getMessage());
+  protected function getApiResponse(Url|string $url, array $options = [], string $method = 'GET') {
+    $url = $url instanceof Url ? $url->toString(TRUE)->getGeneratedUrl() : $url;
+    $attempt = 0;
+    while (TRUE) {
+      try {
+        $response = $this->client->request($method, $url, $options);
+        break;
+      }
+      catch (GuzzleException | \Exception $e) {
+        $error_response = $e instanceof RequestException ? $e->getResponse() : NULL;
+        $wait = $this->getRetryWait($error_response, $attempt);
+        $context = [
+          '@status' => $error_response ? $error_response->getStatusCode() : 'none',
+          '@limit' => $error_response ? ($error_response->getHeaderLine('X-Gateway-Limit') ?: 'none') : 'none',
+          '@error' => $error_response ? ($error_response->getHeaderLine('X-Gateway-Error') ?: 'none') : 'none',
+          // Guzzle puts the response body, like {"error":"invalid_request"},
+          // on a new line in the message.
+          '@message' => preg_replace('/\s+/', ' ', $e->getMessage()),
+          '@wait' => $wait,
+        ];
+
+        if ($wait !== NULL) {
+          $this->logger->warning('CAP API request failed with status @status (X-Gateway-Limit: @limit, X-Gateway-Error: @error). Retrying in @wait seconds.', $context);
+          $this->wait($wait);
+          $attempt++;
+          continue;
+        }
+
+        $this->cache->delete('cap:access_token');
+        // Most errors originate from the API itself, log the error and let it
+        // fall over.
+        $this->logger->error('CAP API request failed with status @status (X-Gateway-Limit: @limit, X-Gateway-Error: @error): @message', $context);
+        throw new \Exception($e->getMessage(), 0, $e);
+      }
     }
     return $response->getStatusCode() == 200 ? json_decode((string) $response->getBody(), TRUE, 512, JSON_THROW_ON_ERROR) : FALSE;
+  }
+
+  /**
+   * Get how long to wait before retrying a failed request.
+   *
+   * Only command line requests (drush and cron) wait, so a page request is
+   * never held up for minutes. All the waits in one process together are
+   * limited to MAX_TOTAL_RETRY_WAIT, after which requests fail right away.
+   *
+   * @param \Psr\Http\Message\ResponseInterface|null $response
+   *   The failed response, if there was one.
+   * @param int $attempt
+   *   How many retries have already been made.
+   *
+   * @return int|null
+   *   Seconds to wait, or NULL if the request should not be retried.
+   */
+  protected function getRetryWait(?ResponseInterface $response, int $attempt): ?int {
+    if (
+      !$response ||
+      PHP_SAPI !== 'cli' ||
+      $attempt >= self::MAX_RETRIES ||
+      !in_array($response->getStatusCode(), self::RETRY_STATUS_CODES)
+    ) {
+      return NULL;
+    }
+    $retry_after = $response->getHeaderLine('Retry-After');
+    // Without a Retry-After header, back off for 1 minute, then 2.
+    $wait = max(is_numeric($retry_after) ? (int) $retry_after : 60 * ($attempt + 1), 1);
+    if ($wait > self::MAX_RETRY_WAIT || static::$totalRetryWait + $wait > self::MAX_TOTAL_RETRY_WAIT) {
+      return NULL;
+    }
+    static::$totalRetryWait += $wait;
+    return $wait;
+  }
+
+  /**
+   * Reset the time this process has spent waiting on retries.
+   */
+  public static function resetRetryWait(): void {
+    static::$totalRetryWait = 0;
+  }
+
+  /**
+   * Wait before retrying a request.
+   *
+   * @param int $seconds
+   *   Seconds to wait.
+   */
+  protected function wait(int $seconds): void {
+    sleep($seconds);
+  }
+
+  /**
+   * Get the Guzzle options to authenticate a CAP API request.
+   *
+   * The CAP gateway only accepts the access token in a bearer token header.
+   *
+   * @return array
+   *   Guzzle request options.
+   */
+  protected function getAuthenticatedRequestOptions(): array {
+    return ['headers' => ['Authorization' => 'Bearer ' . $this->getAccessToken()]];
   }
 
   /**
@@ -167,7 +343,7 @@ class Cap implements CapInterface {
     if ($children) {
       $query['includeChildren'] = 'true';
     }
-    return Url::fromUri(self::CAP_URL, ['query' => $query]);
+    return self::getApiUrl(self::PROFILES_PATH, ['query' => $query]);
   }
 
   /**
@@ -175,7 +351,7 @@ class Cap implements CapInterface {
    */
   public function getWorkgroupUrl(array $workgroups): Url {
     $workgroups = preg_replace('/[^A-Z,:~\-_0-9]/', '', strtoupper(implode(',', array_unique($workgroups))));
-    return Url::fromUri(self::CAP_URL, ['query' => ['privGroups' => $workgroups]]);
+    return self::getApiUrl(self::PROFILES_PATH, ['query' => ['privGroups' => $workgroups]]);
   }
 
   /**
@@ -184,16 +360,15 @@ class Cap implements CapInterface {
   public function getSunetUrl(array $sunetids): Url {
     $sunetids = array_unique($sunetids);
     $query = ['uids' => implode(',', $sunetids), 'ps' => count($sunetids)];
-    return Url::fromUri(self::CAP_URL, ['query' => $query]);
+    return self::getApiUrl(self::PROFILES_PATH, ['query' => $query]);
   }
 
   /**
    * {@inheritDoc}
    */
   public function getTotalProfileCount(Url $url): int {
-    $token = $this->getAccessToken();
-    $url->mergeOptions(['query' => ['ps' => 1, 'access_token' => $token]]);
-    $response = $this->getApiResponse($url);
+    $url->mergeOptions(['query' => ['ps' => 1]]);
+    $response = $this->getApiResponse($url, $this->getAuthenticatedRequestOptions());
     return (int) ($response['totalCount'] ?? 0);
   }
 
@@ -276,9 +451,8 @@ class Cap implements CapInterface {
       return $cache->data;
     }
 
-    $options = ['query' => ['access_token' => $this->getAccessToken()]];
     // AA00 is the root level of all Stanford.
-    $result = $this->getApiResponse(Url::fromUri(self::API_URL . '/cap/v1/orgs/AA00', $options));
+    $result = $this->getApiResponse(self::getApiUrl('/cap/v1/orgs/AA00'), $this->getAuthenticatedRequestOptions());
 
     if ($result) {
       $this->cache->set('cap:org_data', $result, time() + 60 * 60 * 24 * 7, [
@@ -301,16 +475,25 @@ class Cap implements CapInterface {
       return $cache->data['access_token'];
     }
 
-    $options = ['query' => ['grant_type' => 'client_credentials']];
-    $result = $this->getApiResponse(Url::fromUri(self::AUTH_URL, $options), [
+    // The CAP gateway only accepts the grant type in the POST body.
+    $result = $this->getApiResponse(self::getAuthUrl(), [
+      'form_params' => ['grant_type' => 'client_credentials'],
       'auth' => [$this->clientId, $this->clientSecret],
-    ]);
-    $this->cache->set('cap:access_token', $result, time() + $result['expires_in'] - 3600, [
+    ], 'POST');
+    if (empty($result['access_token'])) {
+      return NULL;
+    }
+
+    // Expire the cached token a little before the token itself expires. A
+    // fixed one hour margin would never cache a one hour token, and every
+    // request would fetch a new token.
+    $expires_in = (int) ($result['expires_in'] ?? 3600);
+    $this->cache->set('cap:access_token', $result, time() + (int) ($expires_in * 0.9), [
       'cap',
       'cap:token',
     ]);
 
-    return $result['access_token'] ?? NULL;
+    return $result['access_token'];
   }
 
 }
