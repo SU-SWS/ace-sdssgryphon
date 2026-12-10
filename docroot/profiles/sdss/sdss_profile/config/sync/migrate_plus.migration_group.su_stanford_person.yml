@@ -11,8 +11,8 @@ shared_configuration:
   source:
     authentication:
       plugin: oauth2
-      base_uri: 'https://authz.stanford.edu'
-      token_url: /oauth/token
+      base_uri: 'https://authz.med.stanford.edu'
+      token_url: /oauth2/token
       grant_type: client_credentials
       client_id: '[client_id]'
       client_secret: '[client_secret]'
