@@ -22,13 +22,13 @@ None.
 None.
 
 ### Fixed
-None.
+SDSS-1670: Events importer settings page no longer errors (500) when the legacy events feed is unreachable or returns invalid XML.
 
 ### Security
 SDSS-1670: Security hotfix for the 2026-12-16 Drupal SAs and outstanding contrib/vendor advisories. Drupal core 10.6.24 (SA-CORE-2026-017/018/019/020), SAML Authentication 3.17.0 (SA-CONTRIB-2026-347) with xmlseclibs 4.0.2, JSON:API Search API 1.1.0, JSON:API Resources 1.10.0, GraphQL 4.16.0, Page Manager 4.1.0, Paragraphs Edit 3.0.2, Smart Trim 2.3.2, and Symfony, Twig and Guzzle security releases.
 
 ### Maintenance
-None.
+SDSS-1670: Documented the security hotfix release process; skipped two media acceptance tests that need purl.stanford.edu oEmbed access, which CI runners don't have.
 
 
 ## [4.20.0] Chamaeleon - 2026-08-05
