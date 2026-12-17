@@ -78,8 +78,8 @@ class StanfordEventsImporter {
    * Turns the raw xml return value into a key value pair and saves it into the
    * state for the site.
    *
-   * @param string $raw
-   *   Raw XML string.
+   * @param string|bool $raw
+   *   Raw XML string, or FALSE if the fetch failed.
    * @param array $options
    *   A keyed array of options. Expects:
    *   - guids: An xpath string to the key
@@ -89,9 +89,26 @@ class StanfordEventsImporter {
    *   Success or not.
    */
   public function parseXml($raw, array $options) {
-    $xml = new \SimpleXMLElement($raw);
-    $guids = $xml->xpath($options['guids']);
-    $labels = $xml->xpath($options['label']);
+    if (!is_string($raw) || trim($raw) === '') {
+      return FALSE;
+    }
+
+    // The feed may be unreachable or return a non-XML response. Fail
+    // gracefully instead of throwing on the importer form.
+    $use_errors = libxml_use_internal_errors(TRUE);
+    try {
+      $xml = new \SimpleXMLElement($raw);
+    }
+    catch (\Exception $e) {
+      return FALSE;
+    }
+    finally {
+      libxml_clear_errors();
+      libxml_use_internal_errors($use_errors);
+    }
+
+    $guids = $xml->xpath($options['guids']) ?: [];
+    $labels = $xml->xpath($options['label']) ?: [];
 
     array_walk($guids, function (&$val) {
       $val = $val->__toString();

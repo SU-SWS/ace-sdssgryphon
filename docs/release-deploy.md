@@ -10,6 +10,8 @@
   - Create a code artifact for deployment and push it to Acquia.
 - Once the code artifact is pushed to Acquia, it is deployed to production through the Acquia Cloud UI.
 
+:rotating_light: **Urgent security fixes** that can't wait for the next regular release follow a shorter path that skips the development branch. See [Security Hotfix Releases](#security-hotfix-releases).
+
 ## Requirements
 *See [SDSS Development Requirements](development-requirements.md)*
 
@@ -190,6 +192,70 @@ If any sites failed, follow troubleshooting steps in this document (below).
     > Full release notes in thread.
 - Announce in internal Slack channel:
   - Notify of successful deployment, next release version, and tentative release date.
+
+## Security Hotfix Releases
+
+Use this process when a security advisory (Drupal SA, CVE) needs to reach production before the next regular release. The hotfix is built from the **latest release tag**, not the development branch. That way only the security updates ship, and none of the unreleased work on the development branch goes out with them.
+
+The hotfix branch is also the release branch. There is no separate `release-VERSION` branch or second PR.
+
+### 1. Branch from the latest release tag
+```bash
+git fetch --tags origin
+git tag --sort=-v:refname | head -3   # confirm the latest release tag
+git checkout -b TICKET--security-hotfix LATEST_TAG
+# Example:
+git checkout -b SDSS-1670--security-hotfix 4.21.0
+composer install
+```
+
+### 2. Start from a fresh local install
+```bash
+drush @default.local si sdss_profile -y
+drush @default.local ci -y   # repeat until there is nothing left to import
+```
+
+### 3. Find what needs updating
+```bash
+composer audit --locked
+```
+- Cover the advisories that prompted the hotfix, plus any other advisory that a composer update can fix **within the existing constraints**.
+- **Do not change constraints in `composer.json` to reach a fix.** If an advisory needs a constraint change (e.g. a new major version), note it in the PR and leave it for regular maintenance.
+- Use `composer update -w PACKAGES --dry-run` to see how far each package can move. Use `composer why-not PACKAGE VERSION` to see what blocks one that can't.
+
+### 4. Update only the affected packages
+```bash
+composer update -w PACKAGE_1 PACKAGE_2 ... drupal/core-recommended drupal/core-composer-scaffold drupal/core-dev
+```
+- Prefer `-w` (direct dependencies of the named packages) over `-W` (all dependencies), so unrelated packages don't move.
+- Watch the patch output. Patches against updated packages may need a reroll (see [Patching](patching.md)).
+- Review the changelogs of every package that jumped more than one patch version, especially for behavior visible to users or editors. A dependency bump can bring regressions with it. If a non-security dependency causes problems, hold it at its current version without touching `composer.json`:
+  ```bash
+  composer update VENDOR/PACKAGE --with VENDOR/PACKAGE:CURRENT_VERSION
+  ```
+
+### 5. Database updates, config export, and testing
+```bash
+drush @default.local updatedb -y
+drush @default.local cr
+drush @default.local config-export -y
+composer audit --locked   # only the known, constraint-blocked advisories should remain
+```
+Smoke-test the areas the updated packages touch, and check the status report (`/admin/reports/status`).
+
+### 6. Bump the version and update the CHANGELOG
+- Bump the **patch** version (e.g. `4.21.0` → `4.21.1`) in the files listed in [Increment Version Numbers](#increment-version-numbers).
+- Add a CHANGELOG entry with the advisories fixed under **Security**.
+- Commit and push.
+
+### 7. Open the PR directly into `main`
+- Base branch: `main`. Title: the version (e.g. `4.21.1`). Label: `patch`.
+- In the description, list the advisories fixed, the advisories left unpatched (and why), and the `composer-lock-diff` output (`composer-lock-diff --md --from=LATEST_TAG --to=HEAD`).
+- Merge with a **merge commit** titled with the version. Releases and artifacts are created as for a regular release.
+
+### 8. Deploy and back to dev
+- Create backups, deploy, and monitor exactly as for a regular release (see the sections above).
+- Merge `main` back into the development branch as described in [Create a Back-to-Dev PR and Merge](#create-a-back-to-dev-pr-and-merge). If the development branch has diverged, `composer.lock` will likely conflict. Resolve it by taking the development branch's lock file and re-running the same targeted `composer update -w`, then `updatedb`/`config-export` if needed.
 
 ## Troubleshooting a Deployment
 
