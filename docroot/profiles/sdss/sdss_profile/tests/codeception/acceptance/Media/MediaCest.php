@@ -1,5 +1,6 @@
 <?php
 
+use Codeception\Attribute\Skip;
 use Faker\Factory;
 
 require_once __DIR__ . '/../TestFilesTrait.php';
@@ -126,6 +127,7 @@ class MediaCest {
   /**
    * Embeddable form fields.
    */
+  #[Skip('GitHub Actions runners cannot reach the purl.stanford.edu oEmbed endpoint (it resolves from the Stanford network).')]
   public function testForEmbeddableFormFields(AcceptanceTester $I) {
     $I->logInWithRole('administrator');
     $I->amOnPage('/media/add/embeddable');
@@ -259,6 +261,7 @@ class MediaCest {
   /**
    * SUL Embeddables can be saved.
    */
+  #[Skip('GitHub Actions runners cannot reach the purl.stanford.edu oEmbed endpoint (it resolves from the Stanford network).')]
   public function testArcGis(AcceptanceTester $I) {
     $I->logInWithRole('administrator');
     $I->amOnPage('/media/add/embeddable');
